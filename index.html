@@ -986,13 +986,18 @@ const YT = {
     const sdk = this.sdk();
     if (!sdk) return;
     try {
-      if (sdk.system && typeof sdk.system.isAudioEnabled === 'function') {
-        ytAudioEnabled = !!sdk.system.isAudioEnabled();
+      // Only query isAudioEnabled() inside YouTube Playables; outside YouTube it returns false
+      if (this.inEnv() && sdk.system && typeof sdk.system.isAudioEnabled === 'function') {
+        ytAudioEnabled = sdk.system.isAudioEnabled() !== false;
+      } else {
+        ytAudioEnabled = true;
       }
       if (sdk.system && typeof sdk.system.onAudioEnabledChange === 'function') {
         sdk.system.onAudioEnabledChange(enabled => {
-          ytAudioEnabled = !!enabled;
-          syncAudioMute();
+          if (typeof enabled === 'boolean') {
+            ytAudioEnabled = enabled;
+            syncAudioMute();
+          }
         });
       }
       if (sdk.system && typeof sdk.system.onPause === 'function') {
@@ -1355,7 +1360,6 @@ function tryOpening(S, pl, level, turnCount, profile) {
       const sideCell = mr * 9 + (mc + wing);
       if (pm.includes(sideCell)) return { k: 0, to: sideCell };
     }
-    // Only Hard Architect drops a tempo wall on turn 0; Medium lets the race open up first
     if (level === 'hard' && profile.id === 'architect' && Math.random() < 0.55) {
       const c = wing < 0 ? 3 : 4;
       const r = Math.min(6, Math.max(4, orr - 1));
@@ -1406,7 +1410,6 @@ function tryOpening(S, pl, level, turnCount, profile) {
 
 function easyMove(S, pl, profile) {
   const r = Math.random(), pm = pawnMoves(S, pl);
-  // Always step onto goal if 1 move away
   for (const to of pm) { if (((to / 9) | 0) === GOAL[pl]) return { k: 0, to }; }
   const wallChance = profile.id === 'architect' ? 0.24 : profile.id === 'sprinter' ? 0.10 : 0.16;
   if (S.w[pl] > 0 && r < wallChance) {
@@ -1425,10 +1428,9 @@ function easyMove(S, pl, profile) {
   return best;
 }
 
-// Medium AI: Depth-2 tactical play WITH human-like turning points, anti-wall-spam & suspenseful comebacks
 function mediumMove(S, pl, profile, consecWalls) {
   const myD = dist(S, pl), oppD = dist(S, 1 - pl);
-  const lead = oppD - myD; // positive = bot ahead, negative = player ahead
+  const lead = oppD - myD;
   const pm = pawnMoves(S, pl).map(to => ({ k: 0, to }));
   for (const m of pm) {
     const pv = applyMove(S, pl, m);
@@ -1437,15 +1439,12 @@ function mediumMove(S, pl, profile, consecWalls) {
     if (win) return m;
   }
 
-  // Anti-wall-spam: don't chain walls back-to-back unless player is right on the finish line
   const allowWalls = S.w[pl] > 0 && (consecWalls < 1 || oppD <= 2);
   let moves = pm.slice();
   if (allowWalls) {
-    // Only simple direct path walls (no ruthless multi-wall maze chaining)
     for (const w of wallCands(S, pl, false, profile.id)) moves.push(w);
   }
 
-  // Depth-2 scoring with slight human imperfection
   searchWide = false;
   deadline = performance.now() + LEVELS.medium.maxMs;
   nodes = 0;
@@ -1455,7 +1454,6 @@ function mediumMove(S, pl, profile, consecWalls) {
     aborted = false;
     let s = -search(S, 1, -1e9, 1e9, 1 - pl, 7);
     undoMove(S, pl, m, pv);
-    // Keep game flowing: slightly favor pawn sprints when bot is already ahead
     if (lead >= 1 && m.k === 0) s += 2.6;
     if (lead >= 2 && m.k === 1) s -= 4.5;
     scored.push([s, m]);
@@ -1465,10 +1463,6 @@ function mediumMove(S, pl, profile, consecWalls) {
   scored.sort((a, b) => b[0] - a[0]);
   const best = scored[0][0];
 
-  // Dynamic suspense & turning-point windows:
-  // - If bot is comfortably ahead (lead >= 2): 48% chance to get overconfident (race or leave a tactical opening)
-  // - If neck-and-neck (-1..+1): human-like band so exciting swings happen naturally
-  // - If bot is behind (lead <= -2): fights back sharply to keep endgame tense!
   if (lead >= 2 && Math.random() < 0.48) {
     const pawnScored = scored.filter(x => x[1].k === 0);
     if (pawnScored.length) {
@@ -1478,7 +1472,6 @@ function mediumMove(S, pl, profile, consecWalls) {
   }
 
   let tol = lead >= 2 ? 12.5 : lead >= 0 ? 6.5 : 3.2;
-  // Occasional human tactical slip (18% chance in mid-game) creates dramatic game-flipping turning points
   if (oppD > 2 && myD > 2 && Math.random() < 0.18) tol += 6.5;
 
   const pool = scored.filter(x => x[0] >= best - tol).slice(0, 4);
@@ -1500,7 +1493,6 @@ function aiChoose(S, pl, level, depthOverride, maxMsOverride, profile, turnCount
   if (level === 'easy' && !depthOverride) return easyMove(S, pl, curProfile);
   if (level === 'medium' && !depthOverride) return mediumMove(S, pl, curProfile, consecWalls || 0);
 
-  // Hard mode (and Pro Hints): full depth iterative deepening with maze-chaining
   const cfg = LEVELS[level] || LEVELS.hard;
   searchWide = depthOverride ? true : cfg.wide;
   const targetDepth = depthOverride || cfg.depth;
@@ -1682,7 +1674,7 @@ function rankInfo(pts) {
 }
 
 /* =====================================================================
-   AUDIO (Platform Mute Priority + Ad Pause + iOS Interrupted Recovery)
+   AUDIO (Android Gesture Unlock + YouTube Host Mute + iOS Recovery)
    ===================================================================== */
 let AC = null;
 function isMuted() { return store.muted || !ytAudioEnabled || ytPaused || document.hidden; }
@@ -1702,8 +1694,11 @@ function syncAudioMute() {
   renderControls();
 }
 function unlockAudio() {
-  if (!AC || isMuted()) return;
-  if (AC.state === 'suspended' || AC.state === 'interrupted') AC.resume().catch(() => {});
+  if (isMuted()) return;
+  const ctx = ensureAudio();
+  if (ctx && (ctx.state === 'suspended' || ctx.state === 'interrupted')) {
+    ctx.resume().catch(() => {});
+  }
 }
 document.addEventListener('touchend', unlockAudio, { passive: true });
 document.addEventListener('pointerdown', unlockAudio, { passive: true });
@@ -1718,13 +1713,17 @@ function tone(f, d = .08, type = 'sine', v = .06, slide = 0, when = 0) {
   if (isMuted()) return;
   const ctx = ensureAudio();
   if (!ctx) return;
-  try {
-    const t = ctx.currentTime + when, o = ctx.createOscillator(), g = ctx.createGain();
-    o.type = type; o.frequency.setValueAtTime(f, t);
-    if (slide) o.frequency.exponentialRampToValueAtTime(f * slide, t + d);
-    g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(.0001, t + d);
-    o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + d + .03);
-  } catch (e) {}
+  const playNow = () => {
+    try {
+      const t = ctx.currentTime + when, o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = type; o.frequency.setValueAtTime(f, t);
+      if (slide) o.frequency.exponentialRampToValueAtTime(f * slide, t + d);
+      g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(.0001, t + d);
+      o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + d + .03);
+    } catch (e) {}
+  };
+  if (ctx.state === 'running') playNow();
+  else ctx.resume().then(playNow).catch(() => {});
 }
 const sfx = {
   move: () => tone(520, .07, 'triangle', .065, 1.2),
@@ -2081,7 +2080,6 @@ function renderPlayers() {
   }
 }
 
-// Coin-only Undo & Hint refill helpers (100% ad-free for YouTube Playables)
 function canCoinUndo() {
   return !game.two && !game.tut && game.undos <= 0 && game.hist.length > 0 && store.coins >= COIN_REFILL_COST;
 }
@@ -2487,7 +2485,7 @@ function finish(winner) {
   const human = !game.two;
   let title, sub, win = false, tag = '';
   let ptsGain = 0, coinGain = 0;
-  let bonusAction = null; // 'rewind' | 'saveStreak' | null (100% coin-based, ad-free)
+  let bonusAction = null;
   endState = {
     win: false, ptsGain: 0, coinGain: 0, used: false,
     prevStreak: preStore.streak, preStore, action: null
@@ -3101,4 +3099,4 @@ window.WallRush = {
 })();
 </script>
 </body>
-      </html>
+  </html>
