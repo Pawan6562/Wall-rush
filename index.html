@@ -2158,4 +2158,855 @@ svg.addEventListener('contextmenu', e => {
 
 svg.addEventListener('wheel', e => {
   if (!inputOK() || game.mode !== 'wall' || !game.preview) return;
- 
+  e.preventDefault();
+  const now = performance.now();
+  if (now - wheelLock > 130) { wheelLock = now; rotate(); }
+}, { passive: false });
+
+svg.addEventListener('pointerdown', e => {
+  lastPointerType = e.pointerType || 'mouse';
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (!inputOK()) return;
+  game.hint = null;
+  if (game.mode === 'wall') {
+    downPrev = pkey(game.preview);
+    moved = false;
+    setPreview(slotAt(toT(e)));
+  }
+});
+
+svg.addEventListener('pointermove', e => {
+  lastPointerType = e.pointerType || 'mouse';
+  if (!inputOK() || game.mode !== 'wall') return;
+  if (e.pointerType === 'mouse' || e.buttons) {
+    const k0 = pkey(game.preview), s = slotAt(toT(e));
+    if (pkey(s) === k0) return;
+    setPreview(s);
+    if (e.buttons) moved = true;
+  }
+});
+
+svg.addEventListener('pointerup', e => {
+  lastPointerType = e.pointerType || 'mouse';
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (!inputOK()) return;
+  if (game.mode === 'move') {
+    const cell = cellAt(toT(e));
+    if (legalMoves().includes(cell)) commit({ k: 0, to: cell });
+    else if (cell !== S.p[game.turn]) { sfx.bad(); shake(); }
+  } else if (game.preview) {
+    if (game.tut && !tutAllows('place')) {
+      if (game.preview.status !== 'trap') {
+        toast('Aim at the glowing gold gap to test the rule');
+        sfx.tick();
+      }
+      return;
+    }
+    if (game.preview.status !== 'ok') {
+      updateStatus(REASON[game.preview.status], 'bad');
+      sfx.bad(); shake();
+      return;
+    }
+    if (e.pointerType === 'mouse') {
+      placeWall();
+    } else {
+      if (!moved && downPrev === pkey(game.preview)) placeWall();
+      else updateStatus('Looks good — tap again or press Place');
+    }
+  }
+});
+
+function setMode(m) {
+  if (!humanTurn()) return;
+  if (game.tut && !tutAllows(m === 'wall' ? 'wall' : 'move')) return;
+  if (m === 'wall' && S.w[game.turn] <= 0) { updateStatus('No walls left', 'bad'); return; }
+  game.mode = m; game.hint = null;
+  if (m === 'move') game.preview = null;
+  render(); updateStatus(); sfx.tick();
+  if (game.tut && m === 'wall') tutOnMode();
+}
+$('mMove').onclick = () => setMode('move');
+$('mWall').onclick = () => setMode('wall');
+$('bRot').onclick = () => rotate();
+$('bPlace').onclick = () => placeWall();
+
+function rotate() {
+  if (!humanTurn() || game.mode !== 'wall' || !game.preview || !tutAllows('rotate')) return;
+  setPreview({ o: 1 - game.preview.o, c: game.preview.c, r: game.preview.r });
+  sfx.tick();
+}
+function placeWall() {
+  if (!humanTurn() || game.mode !== 'wall' || !game.preview || game.preview.status !== 'ok' || !tutAllows('place')) return;
+  const { o, c, r } = game.preview;
+  game.preview = null; game.mode = 'move';
+  commit({ k: 1, o, c, r });
+}
+
+/* =====================================================================
+   TURN HANDLING, UNDO/HINT REFILLS & ASYNC WORKER AI
+   ===================================================================== */
+function snapshot() { return { S: cloneState(S), turn: game.turn, moves: game.moves.slice(), last: game.last, consecBotWalls: game.consecBotWalls }; }
+
+function commit(m) {
+  const pl = game.turn;
+  const oppBefore = dist(S, 1 - pl);
+  if (!game.tut && (game.two || pl === 0)) game.hist.push(snapshot());
+  const from = applyMove(S, pl, m);
+  game.last = { pl, m, from };
+  game.moves[pl]++;
+  if (pl === 1) game.consecBotWalls = m.k === 1 ? game.consecBotWalls + 1 : 0;
+  game.hint = null;
+  game.freshKey = m.k === 1 ? m.o * 64 + m.r * 8 + m.c : null;
+
+  let isJump = false;
+  if (m.k === 0) {
+    const distMoved = Math.abs((from % 9) - (m.to % 9)) + Math.abs(((from / 9) | 0) - ((m.to / 9) | 0));
+    isJump = distMoved >= 2;
+  }
+  const oppAfter = dist(S, 1 - pl);
+  const detour = m.k === 1 ? (oppAfter - oppBefore) : 0;
+
+  const charObj = pl === 0 ? curPlayerSkin() : curBotSkin();
+  const charLines = pl === 0 ? charObj.lines : charObj;
+  if (m.k === 1) {
+    if (detour >= 3 && !game.tut) {
+      sfx.bigBlock();
+      playVoice(charObj.voice);
+      showBubble(pl, pickLine(charLines.bigWall));
+      if (pl === 0) {
+        buzz([18, 25, 22]);
+        toast(detour >= 5 ? `Massive Trap! +${detour} detour` : `Great Wall! +${detour} detour`, ICO.bolt);
+      }
+    } else {
+      sfx.wall(); buzz(24);
+      if (!game.tut && (detour >= 2 || Math.random() < 0.38)) {
+        playVoice(charObj.voice);
+        showBubble(pl, pickLine(charLines.wall));
+      }
+    }
+  } else if (isJump) {
+    sfx.jump(); buzz(16);
+    if (!game.tut) {
+      playVoice(charObj.voice);
+      showBubble(pl, pickLine(charLines.jump));
+      if (pl === 0) toast('Clean Jump!', ICO.bolt);
+    }
+  } else {
+    sfx.move(); buzz(10);
+  }
+
+  if (!game.tut && !game.two && pl === 0) {
+    if (detour > game.bestDetour) game.bestDetour = detour;
+    if (isJump) game.didJump = true;
+    if (detour >= 3) {
+      const done = advanceQuest('detour', 1);
+      if (done) { sfx.coin(); toast(`Mission Complete: +${done.reward} coins!`, ICO.coin); }
+    }
+    if (isJump) {
+      const done = advanceQuest('jump', 1);
+      if (done) { sfx.coin(); toast(`Mission Complete: +${done.reward} coins!`, ICO.coin); }
+    }
+  }
+
+  if (game.tut) { render(); tutOnCommit(); return; }
+  if (atGoal(S, pl)) { game.over = true; render(); finish(pl); return; }
+  game.turn = 1 - pl;
+  game.mode = 'move'; game.preview = null;
+  render(); updateStatus();
+  if (!game.two && game.turn === 1) scheduleAI();
+}
+
+function scheduleAI() {
+  game.thinking = true; render(); updateStatus();
+  const t0 = performance.now(), token = ++scheduleAI.tok;
+  requestAI(S, 1, game.level, 0, 0, game.botProfile, game.moves[1], game.consecBotWalls).then(m => {
+    if (token !== scheduleAI.tok) return;
+    const wait = Math.max(0, 460 - (performance.now() - t0));
+    setTimeout(() => {
+      if (token !== scheduleAI.tok) return;
+      game.thinking = false;
+      commit(m);
+    }, wait);
+  });
+}
+scheduleAI.tok = 0;
+
+function performUndo(consumeCount) {
+  if (!game.hist.length) return;
+  const sn = game.hist.pop();
+  S = sn.S; game.turn = sn.turn; game.moves = sn.moves; game.last = sn.last; game.consecBotWalls = sn.consecBotWalls || 0;
+  game.mode = 'move'; game.preview = null; game.hint = null; game.freshKey = null;
+  lastW[0] = S.w[0]; lastW[1] = S.w[1];
+  if (consumeCount && !game.two) game.undos = Math.max(0, game.undos - 1);
+  render(); updateStatus(); sfx.tick();
+}
+
+$('bUndo').onclick = () => {
+  if (game.tut || !humanTurn() || !game.hist.length) return;
+  if (game.two || game.undos > 0) {
+    performUndo(true);
+    return;
+  }
+  if (canCoinUndo()) {
+    store.coins -= COIN_REFILL_COST;
+    saveStore();
+    performUndo(false);
+    toast(`Undone (-${COIN_REFILL_COST} coins)`, ICO.coin);
+  }
+};
+
+let hintBusy = false;
+function performHint(consumeCount) {
+  if (hintBusy) return;
+  hintBusy = true;
+  const token = scheduleAI.tok;
+  requestAI(S, 0, 'hard', 3, 280, null, 99).then(m => {
+    hintBusy = false;
+    if (token !== scheduleAI.tok || !humanTurn() || game.tut) return;
+    if (consumeCount) game.hints = Math.max(0, game.hints - 1);
+    if (m.k === 0) {
+      game.mode = 'move'; game.preview = null; game.hint = m.to;
+      toast('Pro Hint: move to this square', ICO.hint);
+    } else {
+      game.mode = 'wall'; game.hint = null;
+      setPreview({ o: m.o, c: m.c, r: m.r });
+      toast('Pro Hint: place this wall', ICO.hint);
+    }
+    render(); updateStatus(); sfx.tick();
+  });
+}
+
+$('bHint').onclick = () => {
+  if (game.tut || !humanTurn() || game.two || hintBusy) return;
+  if (game.hints > 0) {
+    performHint(true);
+    return;
+  }
+  if (canCoinHint()) {
+    store.coins -= COIN_REFILL_COST;
+    saveStore();
+    performHint(false);
+  }
+};
+
+/* =====================================================================
+   END OF GAME: COIN-BASED REWIND & STREAK SHIELD
+   ===================================================================== */
+function finish(winner) {
+  const preStore = cloneStore();
+  game.started = false;
+  matchesFinished++;
+  const human = !game.two;
+  let title, sub, win = false, tag = '';
+  let ptsGain = 0, coinGain = 0;
+  let bonusAction = null;
+  endState = {
+    win: false, ptsGain: 0, coinGain: 0, used: false,
+    prevStreak: preStore.streak, preStore, action: null
+  };
+  const completedQuests = [];
+
+  if (!human) {
+    title = (winner === 0 ? 'Blue' : 'Red') + ' Wins!';
+    sub = `Reached the goal in <b>${game.moves[winner]}</b> turns.`;
+    win = true;
+  } else {
+    win = winner === 0;
+    const myRemaining = dist(S, 0);
+    const botRemaining = dist(S, 1);
+    const rivalName = game.botProfile ? game.botProfile.name : 'Bot';
+
+    const basePts = { easy: 8, medium: 15, hard: 25 }[game.level] || 15;
+    const baseCoins = win ? ({ easy: 15, medium: 25, hard: 40 }[game.level] || 25) : 5;
+    const before = rankInfo(store.pts);
+
+    if (win) {
+      store.wins++;
+      store.streak++;
+      store.best = Math.max(store.best, store.streak);
+      const mult = streakMult(store.streak);
+      const comeback = game.maxDeficit >= 3;
+      ptsGain = basePts + (comeback ? 5 : 0);
+      coinGain = Math.round(baseCoins * mult) + (comeback ? 10 : 0);
+      store.pts += ptsGain;
+      store.coins += coinGain;
+
+      if (comeback) tag = 'Epic Comeback · +10 bonus coins';
+      else if (botRemaining === 1) tag = 'Photo Finish · Won by 1 step!';
+      else if (mult > 1) tag = `${store.streak} Win Streak · ${mult}x Coins!`;
+
+      const qChecks = [
+        advanceQuest('wins', 1),
+        advanceQuest('play', 1),
+        S.w[0] >= 5 ? advanceQuest('saver', 1) : null,
+        store.streak >= 2 ? advanceQuest('streak', 1) : null,
+        (game.botProfile && (game.botProfile.id === 'architect' || game.botProfile.id === 'fortress')) ? advanceQuest('beatStyle', 1) : null,
+        (game.level === 'medium' || game.level === 'hard') ? advanceQuest('medhard', 1) : null
+      ];
+      qChecks.forEach(c => { if (c) completedQuests.push(c); });
+    } else {
+      const brokenStreak = preStore.streak;
+      store.losses++;
+      store.streak = 0;
+      store.pts = Math.max(0, store.pts - 4);
+      coinGain = baseCoins;
+      store.coins += coinGain;
+      const qPlay = advanceQuest('play', 1);
+      if (qPlay) completedQuests.push(qPlay);
+
+      if (myRemaining === 1) tag = 'Heartbreaker · Only 1 step away!';
+      else if (myRemaining === 2) tag = 'So Close · Just 2 steps away!';
+      else if (brokenStreak >= 2) tag = `${brokenStreak}-Win Streak Broken!`;
+
+      if (!game.rewound && game.hist.length >= 2 && preStore.coins >= REWIND_COIN_COST) {
+        bonusAction = 'rewind';
+      } else if (brokenStreak >= 2 && store.coins >= STREAK_COIN_COST) {
+        bonusAction = 'saveStreak';
+      }
+    }
+
+    endState = {
+      win, ptsGain: win ? ptsGain : 0, coinGain, used: false,
+      prevStreak: preStore.streak, preStore, action: bonusAction
+    };
+    saveStore();
+
+    const after = rankInfo(store.pts);
+    title = win ? 'Victory!' : `${rivalName} Wins`;
+    sub = win
+      ? `Beat <b>${rivalName}</b> in <b>${game.moves[0]}</b> turns · <b>+${ptsGain}</b> pts · <b>+${coinGain}</b> coins`
+      : `<b>${rivalName}</b> reached the edge first · <b>+${coinGain}</b> coins · <b>-4</b> pts`;
+    if (completedQuests.length) {
+      const qSum = completedQuests.reduce((a, b) => a + b.reward, 0);
+      sub += `<br><b style="color:var(--gold)">Mission Complete! +${qSum} bonus coins</b>`;
+    }
+    if (after.idx > before.idx) sub += `<br>Rank up: <b>${after.name}</b>!`;
+
+    $('harderBtn').style.display = win && game.level !== 'hard' ? 'flex' : 'none';
+    $('harderBtn').innerHTML = `${ICO.flame}<span>Challenge ${game.level === 'easy' ? 'Medium' : 'Hard'} Bot</span>`;
+    $('eRankName').textContent = after.name;
+    $('eRankPts').textContent = store.pts + ' pts';
+    $('eRankBar').style.width = before.pct + '%';
+    setTimeout(() => { $('eRankBar').style.width = after.pct + '%'; }, 320);
+
+    $('endQuest').innerHTML = questCardHTML();
+    $('endQuest').style.display = 'block';
+  }
+
+  $('endRank').style.display = human ? '' : 'none';
+  if (!human) { $('harderBtn').style.display = 'none'; $('endQuest').style.display = 'none'; }
+  const badge = $('endBadge');
+  badge.className = 'endBadge ' + (win ? 'win' : 'lose');
+  badge.innerHTML = win ? ICO.trophy : ICO.bot;
+  $('endTitle').textContent = title;
+  const tagEl = $('endTag');
+  tagEl.textContent = tag;
+  tagEl.classList.toggle('on', !!tag);
+  $('endSub').innerHTML = sub;
+  $('againBtn').innerHTML = human
+    ? (win ? `<span>Next Rival</span>${ICO.arrowR}` : `${ICO.play}<span>Run It Back</span>`)
+    : `${ICO.play}<span>Rematch</span>`;
+
+  const bonusBtn = $('endBonusBtn');
+  if (bonusAction === 'rewind') {
+    bonusBtn.style.display = 'flex';
+    bonusBtn.disabled = false;
+    bonusBtn.innerHTML = `${ICO.rewind}<span>Rewind · ${REWIND_COIN_COST}</span>`;
+  } else if (bonusAction === 'saveStreak') {
+    bonusBtn.style.display = 'flex';
+    bonusBtn.disabled = false;
+    bonusBtn.innerHTML = `${ICO.shield}<span>Save Streak · ${STREAK_COIN_COST}</span>`;
+  } else {
+    bonusBtn.style.display = 'none';
+  }
+  $('endBtns').classList.toggle('twoCol', !!bonusAction);
+
+  updateEndUnlockBanner(human);
+  updateStatus(win ? 'Goal reached!' : 'Goal reached by the bot');
+  if (win) { sfx.win(); buzz([40, 40, 80]); confetti(); } else { sfx.lose(); buzz(120); }
+  setTimeout(() => showOv('end'), 820);
+}
+
+function executeRewindTwoTurns() {
+  if (!endState || game.hist.length < 2) return;
+  store = cloneStore();
+  Object.assign(store, endState.preStore);
+  store.coins = Math.max(0, store.coins - REWIND_COIN_COST);
+  saveStore();
+  matchesFinished = Math.max(0, matchesFinished - 1);
+
+  game.hist.pop();
+  const sn = game.hist.pop();
+  S = sn.S;
+  game.turn = sn.turn;
+  game.moves = sn.moves;
+  game.last = sn.last;
+  game.consecBotWalls = sn.consecBotWalls || 0;
+  game.over = false;
+  game.started = true;
+  game.thinking = false;
+  game.mode = 'move';
+  game.preview = null;
+  game.hint = null;
+  game.freshKey = null;
+  game.rewound = true;
+  lastW[0] = S.w[0]; lastW[1] = S.w[1];
+  endState = null;
+
+  hideOv('end');
+  render(true);
+  updateStatus('Second chance! Change your move');
+  sfx.rewind();
+  buzz([20, 30, 20]);
+  toast(`Rewound 2 turns (-${REWIND_COIN_COST} coins)`, ICO.rewind);
+}
+
+$('endBonusBtn').onclick = () => {
+  if (!endState || endState.used || !endState.action) return;
+  const act = endState.action;
+  if (act === 'rewind') {
+    if (endState.preStore.coins < REWIND_COIN_COST) return;
+    endState.used = true;
+    executeRewindTwoTurns();
+  } else if (act === 'saveStreak') {
+    if (store.coins < STREAK_COIN_COST) return;
+    endState.used = true;
+    store.coins -= STREAK_COIN_COST;
+    store.streak = endState.prevStreak;
+    saveStore();
+    $('endBonusBtn').style.display = 'none';
+    $('endBtns').classList.remove('twoCol');
+    $('endTag').textContent = `${store.streak}-Win Streak Protected!`;
+    $('endTag').classList.add('on');
+    $('endSub').innerHTML += `<br><b style="color:var(--gold)">Your ${store.streak}-win streak is safe!</b>`;
+    renderControls();
+    updateEndUnlockBanner(true);
+    sfx.coin();
+    toast(`${store.streak}-Win Streak Saved!`, ICO.shield);
+  }
+};
+
+$('againBtn').onclick = () => { endState = null; newGame(game.level); };
+$('harderBtn').onclick = () => { endState = null; newGame(game.level === 'easy' ? 'medium' : 'hard'); };
+$('toMenuBtn').onclick = () => { endState = null; hideOv('end'); openMenu(); };
+
+function showOv(id) { $(id).classList.add('show'); }
+function hideOv(id) { $(id).classList.remove('show'); }
+
+function updateCoinDisplays() {
+  const html = `${ICO.coin}<span>${store.coins}</span>`;
+  $('menuCoins').innerHTML = html;
+  $('shopCoins').innerHTML = html;
+}
+
+function renderMenuChars() {
+  const strip = $('menuCharStrip');
+  if (!strip) return;
+  strip.innerHTML = '';
+  for (const sk of SKINS) {
+    const owned = store.unlockedSkins.includes(sk.id);
+    const eq = store.skin === sk.id;
+    const canBuy = !owned && store.coins >= sk.cost;
+    const btn = document.createElement('button');
+    btn.className = 'citem' + (eq ? ' eq' : canBuy ? ' canbuy' : owned ? '' : ' locked');
+    btn.title = `${sk.name} — ${sk.tag}`;
+    const shortName = sk.name.split(' ')[sk.name.split(' ').length - 1];
+    const priceHTML = eq
+      ? `<span class="cprice eq">${ICO.check}</span>`
+      : owned
+        ? `<span class="cprice own">Use</span>`
+        : `<span class="cprice">${ICO.coin}${sk.cost}</span>`;
+    btn.innerHTML = `${avatarSVG(sk.svg)}<span class="cname">${shortName}</span>${priceHTML}`;
+    btn.onclick = () => {
+      if (owned) {
+        applyPawnSkin(sk.id); saveStore(); playVoice(sk.voice); renderMenuChars();
+        toast(`${sk.name}: "${pickLine(sk.lines.bigWall)}"`, ICO.palette);
+      } else if (store.coins >= sk.cost) {
+        store.coins -= sk.cost;
+        store.unlockedSkins.push(sk.id);
+        applyPawnSkin(sk.id); saveStore(); sfx.coin(); playVoice(sk.voice);
+        updateCoinDisplays(); renderMenuChars();
+        toast(`Unlocked ${sk.name}!`, ICO.coin);
+      } else {
+        playVoice(sk.voice);
+        toast(`${sk.name} costs ${sk.cost} coins (${sk.cost - store.coins} more needed)`, ICO.coin);
+        openShop('skins', 'menu');
+      }
+    };
+    strip.appendChild(btn);
+  }
+}
+
+function updateEndUnlockBanner(human) {
+  const btn = $('endUnlockBtn');
+  if (!btn) return;
+  if (!human) { btn.style.display = 'none'; return; }
+  const nextSk = nextAffordableSkin();
+  if (nextSk) {
+    btn.style.display = 'flex';
+    btn.innerHTML =
+      `<span class="ubl">${avatarSVG(nextSk.svg)}<span>New Character Ready!<small>${nextSk.name} · ${nextSk.cost} coins</small></span></span>` +
+      `<span class="ubcta">Unlock</span>`;
+    btn.onclick = () => {
+      if (store.coins >= nextSk.cost && !store.unlockedSkins.includes(nextSk.id)) {
+        store.coins -= nextSk.cost;
+        store.unlockedSkins.push(nextSk.id);
+        applyPawnSkin(nextSk.id); saveStore(); sfx.coin(); playVoice(nextSk.voice);
+        updateCoinDisplays();
+        toast(`Unlocked & equipped ${nextSk.name}!`, ICO.coin);
+        updateEndUnlockBanner(true);
+      } else {
+        openShop('skins', 'end');
+      }
+    };
+  } else {
+    btn.style.display = 'none';
+  }
+}
+
+function openMenu() {
+  hideOv('shop');
+  updateCoinDisplays();
+  renderMenuChars();
+  $('menuQuest').innerHTML = questCardHTML();
+  const r = rankInfo(store.pts);
+  $('rankName').textContent = r.name;
+  $('rankPts').textContent = store.pts + ' pts' + (r.next ? ' · next at ' + r.next : ' · MAX');
+  $('rankBar').style.width = r.pct + '%';
+  $('sWins').textContent = store.wins;
+  $('sLoss').textContent = store.losses;
+  $('sStreak').textContent = store.streak;
+  $('sBest').textContent = store.best;
+  $('contBtn').style.display = game.started && !game.over ? 'flex' : 'none';
+  showOv('menu');
+}
+
+/* =====================================================================
+   CUSTOMIZE SHOP (Characters First + Board Themes)
+   ===================================================================== */
+let shopTab = 'skins';
+let shopReturnTo = 'menu';
+
+function renderShop() {
+  updateCoinDisplays();
+  $('tabThemes').classList.toggle('on', shopTab === 'themes');
+  $('tabSkins').classList.toggle('on', shopTab === 'skins');
+  const grid = $('themeGrid');
+  grid.innerHTML = '';
+
+  if (shopTab === 'themes') {
+    for (const t of THEMES) {
+      const owned = store.unlocked.includes(t.id);
+      const eq = store.theme === t.id;
+      const btn = document.createElement('button');
+      btn.className = 'tcard' + (eq ? ' equipped' : '');
+      const meta = eq
+        ? `<span class="tmeta eq">${ICO.check}<span>Equipped</span></span>`
+        : owned
+          ? `<span class="tmeta">Tap to equip</span>`
+          : `<span class="tmeta cost">${ICO.coin}<span>${t.cost} coins</span></span>`;
+      btn.innerHTML =
+        `<div class="tswatch" style="background:${t.bg}"><i style="background:${t.p0}"></i><i style="background:${t.p1}"></i></div>` +
+        `<div class="tname">${t.name}</div>${meta}`;
+      btn.onclick = () => {
+        if (owned) {
+          applyTheme(t.id); saveStore(); sfx.tick(); renderShop();
+          toast(`${t.name} equipped`, ICO.palette);
+        } else if (store.coins >= t.cost) {
+          store.coins -= t.cost;
+          store.unlocked.push(t.id);
+          applyTheme(t.id); saveStore(); sfx.coin(); renderShop();
+          toast(`Unlocked ${t.name}!`, ICO.palette);
+        } else {
+          sfx.bad();
+          toast(`Need ${t.cost - store.coins} more coins`, ICO.coin);
+        }
+      };
+      grid.appendChild(btn);
+    }
+  } else {
+    for (const sk of SKINS) {
+      const owned = store.unlockedSkins.includes(sk.id);
+      const eq = store.skin === sk.id;
+      const btn = document.createElement('button');
+      btn.className = 'tcard' + (eq ? ' equipped' : '');
+      const meta = eq
+        ? `<span class="tmeta eq">${ICO.check}<span>Equipped</span></span>`
+        : owned
+          ? `<span class="tmeta">Tap to equip</span>`
+          : `<span class="tmeta cost">${ICO.coin}<span>${sk.cost} coins</span></span>`;
+      btn.innerHTML =
+        `<div class="skinPreview"><svg viewBox="-5 -5 10 10"><circle r="3.8" fill="var(--blue)" stroke="#fff" stroke-width=".55"/>${sk.svg}</svg></div>` +
+        `<div class="tname">${sk.name}</div><div class="tsub">${sk.tag}</div>${meta}`;
+      btn.onclick = () => {
+        if (owned) {
+          applyPawnSkin(sk.id); saveStore(); playVoice(sk.voice); renderShop();
+          toast(`${sk.name}: "${pickLine(sk.lines.bigWall)}"`, ICO.palette);
+        } else if (store.coins >= sk.cost) {
+          store.coins -= sk.cost;
+          store.unlockedSkins.push(sk.id);
+          applyPawnSkin(sk.id); saveStore(); sfx.coin(); playVoice(sk.voice); renderShop();
+          toast(`Unlocked ${sk.name}!`, ICO.palette);
+        } else {
+          playVoice(sk.voice);
+          toast(`Need ${sk.cost - store.coins} more coins`, ICO.coin);
+        }
+      };
+      grid.appendChild(btn);
+    }
+  }
+}
+
+$('tabThemes').onclick = () => { shopTab = 'themes'; sfx.tick(); renderShop(); };
+$('tabSkins').onclick = () => { shopTab = 'skins'; sfx.tick(); renderShop(); };
+
+function openShop(tab, returnTo) {
+  shopTab = tab || 'skins';
+  shopReturnTo = returnTo || 'menu';
+  hideOv('menu');
+  hideOv('end');
+  renderShop();
+  $('closeShopBtn').textContent = shopReturnTo === 'game' ? 'Back to Match' : shopReturnTo === 'end' ? 'Back' : 'Back to Menu';
+  showOv('shop');
+}
+
+$('openShopBtn').onclick = () => openShop('skins', 'menu');
+$('shelfShopBtn').onclick = () => openShop('skins', 'menu');
+$('charBtn').onclick = () => {
+  if (game.tut) return;
+  openShop('skins', 'game');
+};
+$('closeShopBtn').onclick = () => {
+  hideOv('shop');
+  if (shopReturnTo === 'game' && game.started && !game.over) {
+    render();
+  } else if (shopReturnTo === 'end' && game.over) {
+    updateEndUnlockBanner(!game.two);
+    showOv('end');
+  } else {
+    openMenu();
+  }
+};
+
+document.querySelectorAll('.lvl').forEach(b => b.onclick = () => {
+  scheduleAI.tok++;
+  if (b.dataset.l === 'tut') tutStart();
+  else newGame(b.dataset.l);
+});
+$('contBtn').onclick = () => hideOv('menu');
+$('menuBtn').onclick = openMenu;
+$('sndBtn').onclick = () => { store.muted = !store.muted; saveStore(); syncAudioMute(); sfx.tick(); };
+
+/* =====================================================================
+   KEYBOARD CONTROLS (AZERTY/QWERTY friendly; avoids browser-reserved keys)
+   ===================================================================== */
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if ($('menu').classList.contains('show') || $('end').classList.contains('show') || $('shop').classList.contains('show')) return;
+  const k = e.key.toLowerCase();
+  if (k === 'm' || k === '1') setMode('move');
+  else if (k === 'w' || k === '2') setMode('wall');
+  else if (k === 'r' || e.code === 'Space') {
+    if (game.mode === 'wall' && game.preview) { e.preventDefault(); rotate(); }
+  }
+  else if (k === 'enter') { if (game.mode === 'wall') placeWall(); }
+  else if (k === 'u' || k === 'z') $('bUndo').click();
+  else if (k === 'h') $('bHint').click();
+  else if (k === 'x' || k === 'backspace') {
+    if (game.preview) { e.preventDefault(); game.preview = null; render(); }
+  }
+});
+
+/* =====================================================================
+   DELTA-TIME CONFETTI (Consistent on 60Hz, 120Hz, 144Hz, 165Hz)
+   ===================================================================== */
+const fx = $('fx'), fctx = fx.getContext('2d');
+function confetti() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  fx.width = innerWidth * dpr; fx.height = innerHeight * dpr;
+  const cols = ['#3374f2', '#ec3e45', '#ffc83d', '#22c55e', '#ffffff'];
+  const ps = Array.from({ length: 130 }, () => ({
+    x: innerWidth / 2, y: innerHeight * .45,
+    vx: (Math.random() - .5) * 13.5, vy: -Math.random() * 13.5 - 3,
+    s: 4 + Math.random() * 6, c: cols[(Math.random() * cols.length) | 0],
+    r: Math.random() * 6, vr: (Math.random() - .5) * .35
+  }));
+  const t0 = performance.now();
+  let prev = t0;
+  (function tick(t) {
+    const dt = Math.min((t - prev) / 16.6667, 3);
+    prev = t;
+    const age = t - t0;
+    fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    fctx.clearRect(0, 0, innerWidth, innerHeight);
+    const drag = Math.pow(0.99, dt);
+    for (const p of ps) {
+      p.vy += 0.35 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= drag;
+      p.r += p.vr * dt;
+      fctx.save();
+      fctx.translate(p.x, p.y);
+      fctx.rotate(p.r);
+      fctx.globalAlpha = Math.max(0, 1 - age / 2500);
+      fctx.fillStyle = p.c;
+      fctx.fillRect(-p.s / 2, -p.s / 3, p.s, p.s * .6);
+      fctx.restore();
+    }
+    if (age < 2500) requestAnimationFrame(tick);
+    else fctx.clearRect(0, 0, innerWidth, innerHeight);
+  })(t0);
+}
+
+/* =====================================================================
+   INTERACTIVE TUTORIAL
+   ===================================================================== */
+const ROW0 = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+const TUT = [
+  { id: 'goal', next: true, allow: {}, hl: ROW0,
+    text: () => 'Welcome! You are <b style="color:var(--blue)">Blue</b>. Reach the <b>glowing top edge</b> before <b style="color:var(--red)">Red</b> reaches the bottom.' },
+  { id: 'move', allow: { move: true }, after: 'bot',
+    text: () => `Each turn, <b>move one step</b>. ${usingTouch() ? 'Tap' : 'Click'} any highlighted square to advance.` },
+  { id: 'wallmode', allow: { wall: true }, nudge: ['mWall'],
+    text: () => `Instead of moving, build a <b>wall</b> to slow Red down. ${usingTouch() ? 'Tap' : 'Click'} the <b>Wall</b> button.` },
+  { id: 'wall', mode: 'wall', allow: { aim: true, rotate: true, place: true, wall: true }, nudge: ['bRot'], after: 'bot',
+    text: () => usingTouch()
+      ? 'Tap the board to <b>aim</b> a wall in Red\'s path. Use <b>Rotate</b> to turn it, then tap again or press <b>Place</b>.'
+      : 'Move your cursor to <b>aim</b> a wall in Red\'s path. <b>Right-click</b> or press <b>R</b> to rotate, then <b>click</b> to place it.' },
+  { id: 'trap', mode: 'wall', allow: { aim: true, rotate: true, place: false, wall: true }, okNext: true, hlWall: { o: 0, c: 3, r: 1 },
+    setup() { S = newState(); S.p[0] = 6 * 9 + 4; S.p[1] = 4; S.v[3] = 1; S.v[4] = 1; S.w = [6, 8]; lastW[0] = 6; lastW[1] = 8; },
+    text: () => '<b>Golden rule:</b> you can never completely trap a player. Aim a wall at the <b>glowing gold gap</b> to see what happens.',
+    ok: () => 'Notice the wall turns <b>grey &amp; red</b> — blocked! Every player must keep an open path. Make detours <i>long</i>, never <i>sealed</i>.' },
+  { id: 'jump', allow: { move: true }, cells: [31], hl: [31], after: 'auto',
+    setup() { S = newState(); S.p[0] = 49; S.p[1] = 40; lastW[0] = lastW[1] = 10; },
+    text: () => `Pawns can <b>jump</b>! Red is right in front of you — ${usingTouch() ? 'tap' : 'click'} the glowing square <b>behind</b> Red.`,
+    ok: () => 'Clean jump!' },
+  { id: 'diag', allow: { move: true }, cells: [39, 41], hl: [39, 41], after: 'auto',
+    setup() { S = newState(); S.p[0] = 49; S.p[1] = 40; S.h[3 * 8 + 3] = 2; lastW[0] = lastW[1] = 10; },
+    text: () => 'A wall behind Red blocks the jump — step <b>diagonally</b> around instead. Pick a glowing square.',
+    ok: () => 'Well played!' },
+  { id: 'done', next: true, allow: {}, nextLabel: 'Start Playing',
+    setup() { S = newState(); lastW[0] = lastW[1] = 10; },
+    text: () => 'You\'re ready! <b>First to the opposite edge wins.</b> Tip: save your 10 walls for when Red starts pulling ahead.' }
+];
+
+const curStep = () => (game.tut ? TUT[game.tut.i] : null);
+function tutAllows(k) { const st = curStep(); return !st || !!(st.allow && st.allow[k]); }
+function legalMoves() {
+  let l = pawnMoves(S, game.turn);
+  const st = curStep();
+  if (st && st.cells) l = l.filter(x => st.cells.includes(x));
+  return l;
+}
+function markTutDone() { if (!store.tut) { store.tut = true; saveStore(); } }
+
+function tutStart() {
+  scheduleAI.tok++;
+  hideOv('menu'); hideOv('end'); hideOv('shop');
+  S = newState();
+  game = G0(); game.level = 'easy'; game.started = true; game.tut = { i: 0, ok: false };
+  wallEls.forEach(e => e.remove()); wallEls.clear();
+  clearBubbles();
+  applyBotSkin();
+  lastW[0] = lastW[1] = 10;
+  tutGo(0);
+  fitBoard();
+}
+
+function tutGo(i) {
+  const t = game.tut; if (!t) return;
+  t.i = i; t.ok = false;
+  const st = TUT[i];
+  if (st.setup) st.setup();
+  game.turn = 0; game.thinking = false; game.preview = null; game.hint = null; game.freshKey = null;
+  game.mode = st.mode || 'move'; game.hl = st.hl || null; game.hlWall = st.hlWall || null;
+  if (st.id === 'done') markTutDone();
+  render(true);
+  renderCoach();
+  fitBoard();
+}
+
+function renderCoach() {
+  const t = game.tut; if (!t) return;
+  const st = TUT[t.i], last = t.i >= TUT.length - 1;
+  $('cStep').textContent = 'Step ' + (t.i + 1) + ' / ' + TUT.length;
+  const body = t.ok && st.ok ? st.ok() : st.text();
+  $('cText').innerHTML = body;
+  $('coach').classList.toggle('ok', !!t.ok);
+  $('cNext').style.visibility = st.next || (t.ok && st.okNext) ? 'visible' : 'hidden';
+  $('cNext').innerHTML = `<span>${st.nextLabel || 'Next'}</span>${ICO.arrowR}`;
+  $('cSkip').textContent = last ? 'Replay tutorial' : 'Skip tutorial';
+  document.querySelectorAll('.nudge').forEach(x => x.classList.remove('nudge'));
+  if (!t.ok && st.nudge) st.nudge.forEach(id => { const n = $(id); if (n) n.classList.add('nudge'); });
+}
+
+function tutOnMode() { const st = curStep(); if (st && st.id === 'wallmode') tutGo(game.tut.i + 1); }
+function tutOnPreview() {
+  const t = game.tut, st = curStep();
+  if (st && st.id === 'trap' && !t.ok && game.preview && game.preview.status === 'trap') {
+    t.ok = true; sfx.bad(); buzz(28); renderCoach();
+  }
+}
+function tutBot(then) {
+  const t = game.tut;
+  game.thinking = true; render();
+  setTimeout(() => {
+    if (game.tut !== t) return;
+    const path = bfs(S, S.p[1], GOAL[1], true);
+    if (path && path.length > 1 && path[1] !== S.p[0]) { S.p[1] = path[1]; sfx.move(); }
+    game.thinking = false; render(); then();
+  }, 650);
+}
+function tutOnCommit() {
+  const t = game.tut, st = curStep();
+  if (st.after === 'bot') tutBot(() => { if (game.tut === t) tutGo(t.i + 1); });
+  else if (st.after === 'auto') {
+    t.ok = true; game.thinking = true; game.hl = null; sfx.win(); render(); renderCoach();
+    setTimeout(() => { if (game.tut === t) tutGo(t.i + 1); }, 1150);
+  } else { game.mode = st.mode || 'move'; render(); }
+}
+
+$('cNext').onclick = () => {
+  const t = game.tut; if (!t) return;
+  if (t.i >= TUT.length - 1) { markTutDone(); newGame('easy'); } else tutGo(t.i + 1);
+};
+$('cSkip').onclick = () => {
+  const t = game.tut; if (!t) return;
+  if (t.i >= TUT.length - 1) { tutStart(); return; }
+  markTutDone(); scheduleAI.tok++;
+  document.querySelectorAll('.nudge').forEach(x => x.classList.remove('nudge'));
+  S = newState(); game = G0(); game.level = 'medium';
+  lastW[0] = lastW[1] = 10;
+  wallEls.forEach(e => e.remove()); wallEls.clear();
+  render(true); updateStatus(); openMenu();
+};
+
+/* =====================================================================
+   BOOT
+   ===================================================================== */
+async function boot() {
+  S = newState();
+  game.level = 'medium'; game.turn = 0;
+  applyBotSkin();
+  render(true);
+  updateStatus();
+  fitBoard();
+  await loadStore();
+  applyBotSkin();
+  render(true);
+  updateStatus();
+  fitBoard();
+  if (!store.tut) tutStart();
+  else openMenu();
+}
+boot();
+
+window.WallRush = {
+  newState, cloneState, pawnMoves, wallStatus, applyMove, undoMove,
+  dist, atGoal, blocked, bfs, getState: () => S, getGame: () => game, commit, newGame
+};
+})();
+</script>
+</body>
+  </html>
